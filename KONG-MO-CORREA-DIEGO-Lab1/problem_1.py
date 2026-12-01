@@ -1,3 +1,7 @@
+# EL2805 Reinforcement Learning - Computer Lab 1
+# Mo Kong - Personal number: 040312-9620
+# Diego Correa - Personal number: 011101-5913
+
 # Copyright [2025] [KTH Royal Institute of Technology] 
 # Licensed under the Educational Community License, Version 2.0 (ECL-2.0)
 # This file is part of the Computer Lab 1 for EL2805 - Reinforcement Learning.
