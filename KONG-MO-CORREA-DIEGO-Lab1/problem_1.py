@@ -236,8 +236,12 @@ class Maze:
 
 
 
-    def simulate(self, start, policy, method):
-        
+    def simulate(self, start, policy, method, lifetime=None, rng=None):
+        """Simulate a policy; ValIter uses a geometric lifetime of mean 30.
+
+        Escaping on the final allowed move counts as success. An optional fixed
+        lifetime and NumPy generator allow reproducible simulations and checks.
+        """
         if method not in methods:
             error = 'ERROR: the argument method must be in {}'.format(methods)
             raise NameError(error)
@@ -258,22 +262,23 @@ class Maze:
                 t +=1 # Update time and state for next iteration
                 s = self.map[next_s]
                 
-        if method == 'ValIter': 
-            t = 1 # Initialize current state, next state and time
+        if method == 'ValIter':
+            if rng is None:
+                rng = np.random.default_rng()
+            horizon = int(rng.geometric(1 / 30)) if lifetime is None else int(lifetime)
+            if horizon < 1:
+                raise ValueError('The lifetime must allow at least one move.')
             s = self.map[start]
-            path.append(start) # Add the starting position in the maze to the path
-            next_states = self.__move(s, policy[s]) # Move to next state given the policy and the current state
-            next_s = random.choice(next_states)
-            path.append(next_s) # Add the next state to the path
-            
-            #horizon =                               # Question e
-            # Loop while state is not the goal state
-            while s != next_s and t <= horizon:
-                s = self.map[next_s] # Update state
-                next_states = self.__move(s, policy[s]) # Move to next state given the policy and the current state
-                next_s = random.choice(next_states)
-                path.append(next_s) # Add the next state to the path
-                t += 1 # Update time for next iteration
+            path.append(start)
+
+            for t in range(horizon):
+                if self.states[s] in ('Win', 'Eaten'):
+                    break
+                next_states = self.__move(s, policy[s])
+                # Sample one equally likely minotaur move, retaining duplicates.
+                next_s = next_states[int(rng.integers(len(next_states)))]
+                path.append(next_s)
+                s = self.map[next_s]
         
         return [path, horizon] # Return the horizon as well, to plot the histograms for the VI
 
@@ -327,7 +332,6 @@ def dynamic_programming(env, horizon):
             V[s, t] = action_values[best_action]
             H[s, t] = action_times[best_action]
     return V, policy
-
 
 def part_d(maze, start, max_horizon=30, show=True):
     """Compare optimal escape probabilities with and without minotaur staying.
@@ -435,13 +439,57 @@ def value_iteration(env, gamma, epsilon):
         :return numpy.array policy: Optimal time-varying policy at every state,
                                     dimension S*T
     """
-    #TODO
-
-
-
+    V = np.zeros(env.n_states)
+    policy = np.zeros(env.n_states, dtype=int)
+    while True:
+        new_V = np.zeros(env.n_states)
+        for s in range(env.n_states):
+            action_values = np.zeros(env.n_actions)
+            for a in range(env.n_actions):
+                probabilities = env.transition_probabilities[:, s, a]
+                action_values[a] = (env.rewards[s, a] + gamma * np.sum(probabilities * V))
+            new_V[s] = np.max(action_values)
+        difference = np.max(np.abs(new_V - V))
+        V = new_V
+        if difference <= epsilon * (1 - gamma):
+            break
+    for s in range(env.n_states):
+        action_values = np.zeros(env.n_actions)
+        for a in range(env.n_actions):
+            probabilities = env.transition_probabilities[:, s, a]
+            action_values[a] = (env.rewards[s, a] + gamma * np.sum(probabilities * V))
+        policy[s] = np.argmax(action_values)
 
     return V, policy
 
+
+
+def part_f(env, start, policy, n_games=10000, seed=7):
+    """Estimate escape probability using independent games and poison lifetimes."""
+    rng = np.random.default_rng(seed)
+    outcomes = {'Win': 0, 'Eaten': 0, 'Poisoned': 0}
+
+    for game in range(n_games):
+        path, lifetime = env.simulate(start, policy, 'ValIter', rng=rng)
+        if path[-1] == 'Win':
+            outcomes['Win'] += 1
+        elif path[-1] == 'Eaten':
+            outcomes['Eaten'] += 1
+        else:
+            outcomes['Poisoned'] += 1
+
+    estimate = outcomes['Win'] / n_games
+    standard_error = np.sqrt(estimate * (1 - estimate) / n_games)
+    interval = (max(0, estimate - 1.96 * standard_error),
+                min(1, estimate + 1.96 * standard_error))
+    print(f'\nPart (f): {n_games:,} simulated games (seed {seed})')
+    print(f'Successful escapes: {outcomes["Win"]:,}')
+    print(f'Caught by minotaur: {outcomes["Eaten"]:,}')
+    print(f'Died from poison: {outcomes["Poisoned"]:,}')
+    print(f'Estimated escape probability: {estimate:.6f} ({estimate:.2%})')
+    print(f'Approximate 95% confidence interval: '
+          f'[{interval[0]:.6f}, {interval[1]:.6f}]')
+    return estimate, outcomes, interval
 
 
 def animate_solution(maze, path):
@@ -491,8 +539,8 @@ def animate_solution(maze, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='EL2805 Lab 1 - Maze and Minotaur')
-    parser.add_argument('--part', choices=('c', 'd'), default='c',
-                        help='Run the part (c) simulation or part (d) comparison.')
+    parser.add_argument('--part', choices=('c', 'd', 'e', 'f'), default='c',
+                        help='Run (c) simulation, (d) comparison, (e) value iteration, or (f) 10,000 games.')
     parser.add_argument('--no-show', action='store_true',
                         help='Run without opening figures; part (d) still saves them.')
     args = parser.parse_args()
@@ -513,6 +561,18 @@ if __name__ == "__main__":
     start  = ((0,0), (6,5))
     if args.part == 'd':
         horizons, probabilities, policies = part_d(maze, start, show=not args.no_show)
+    elif args.part in ('e', 'f'):
+        env = Maze(maze, minotaur_can_stay=False)
+        gamma = 29 / 30
+        epsilon = 1e-6
+        print('Part (e): computing the policy with value iteration...', flush=True)
+        V_vi, policy_vi = value_iteration(env, gamma, epsilon)
+        print('Probability of escaping alive:', V_vi[env.map[start]])
+        # L is geometric on 1, 2, ...; escaping on move L counts as success.
+        # The shortest safe route takes 15 moves, so P(L >= 15) = gamma**14.
+        print('Expected value (15-move escape):', gamma ** 14)
+        if args.part == 'f':
+            estimate, outcomes, interval = part_f(env, start, policy_vi)
     else:
         env = Maze(maze) # Create an environment maze
         horizon = 20
