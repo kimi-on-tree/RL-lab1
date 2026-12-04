@@ -2,11 +2,22 @@
 # Mo Kong - Personal number: 040312-9620
 # Diego Correa - Personal number: 011101-5913
 
-# Copyright [2025] [KTH Royal Institute of Technology] 
+# Copyright [2025] [KTH Royal Institute of Technology]
 # Licensed under the Educational Community License, Version 2.0 (ECL-2.0)
 # This file is part of the Computer Lab 1 for EL2805 - Reinforcement Learning.
 
+# Problem 2 (b): Sarsa(lambda) with linear function approximation on a
+# Fourier basis of order p = 2, applied to MountainCar-v0.
+#
+#   Q_w(s, a) = w_a^T phi(s),    phi_i(s) = cos(pi * eta_i^T s),   s in [0,1]^2
+#
+# The weights are stored in a k x m matrix W (one row w_a per action) and the
+# frequency vectors in an m x n matrix N (one row eta_i per basis function),
+# exactly the format expected by check_solution.py.
+
 # Load packages
+import pickle
+import itertools
 import numpy as np
 import gymnasium as gym
 import torch
@@ -19,12 +30,16 @@ k = env.action_space.n      # tells you the number of actions
 low, high = env.observation_space.low, env.observation_space.high
 
 # Parameters
-N_episodes = 100        # Number of episodes to run for training
+N_episodes = 200        # Number of episodes to run for training
 discount_factor = 1.    # Value of gamma
-
-
-# Reward
-episode_reward_list = []  # Used to save episodes reward
+p = 2                   # Order of the Fourier basis
+lambda_ = 0.9           # Eligibility trace parameter (lambda)
+alpha = 0.001           # Base learning rate (scaled per basis by 1/||eta_i||)
+momentum = 0.0          # Momentum m for SGD with Nesterov acceleration (0 = plain SGD)
+epsilon = 0.0           # Exploration rate of the epsilon-greedy policy
+                        # (exploration comes from the optimistic zero init of Q)
+trace_clip = 5.         # Eligibility trace clipped to [-trace_clip, trace_clip]
+seed = 0                # Random seed (for reproducibility)
 
 
 # Functions used during training
@@ -45,46 +60,285 @@ def scale_state_variables(s, low=env.observation_space.low, high=env.observation
     return x
 
 
-# Training process
-for i in range(N_episodes):
-    # Reset enviroment data
-    done = False
-    truncated = False
-    state = scale_state_variables(env.reset()[0])
-    total_episode_reward = 0.
+# ---------------------------------------------------------------------------
+# Fourier basis
+# ---------------------------------------------------------------------------
+def fourier_basis(p, n=2):
+    ''' Full (coupled) Fourier basis of order p in n variables.
+        Returns the m x n matrix N whose rows are all eta in {0,...,p}^n,
+        so m = (p+1)^n (= 9 for p = 2, n = 2). The row [0, 0] gives the
+        constant feature cos(0) = 1, i.e. a bias term.
+    '''
+    return np.array(list(itertools.product(range(p + 1), repeat=n)), dtype=float)
 
-    while not (done or truncated):
-        # Take a random action
-        # env.action_space.n tells you the number of actions
-        # available
-        action = np.random.randint(0, k)
-            
-        # Get next state and reward.  The done variable
-        # will be True if you reached the goal position,
-        # False otherwise. Truncated is true if you reach 
-        # the maximal number of time steps, False else.
-        next_state, reward, done, truncated, _ = env.step(action)
-        next_state = scale_state_variables(next_state)
+def features(x, eta):
+    ''' Feature vector phi(x) = cos(pi * N x), x already scaled to [0,1]^2 '''
+    return np.cos(np.pi * eta @ x)
 
-        # Update episode reward
-        total_episode_reward += reward
-            
-        # Update state for next iteration
-        state = next_state
+def Qvalues(phi, W):
+    ''' Q(s, .) for all actions: vector of length k, Q(s, a) = w_a^T phi(s) '''
+    return W @ phi
 
-    # Append episode reward
-    episode_reward_list.append(total_episode_reward)
+def epsilon_greedy(q, epsilon, rng):
+    ''' With probability epsilon a uniformly random action, otherwise greedy
+        (ties broken at random so that a zero-initialised Q does not always
+        pick action 0).
+    '''
+    if rng.random() < epsilon:
+        return int(rng.integers(len(q)))
+    best = np.flatnonzero(q == q.max())
+    return int(rng.choice(best))
 
-    # Close environment
+
+# ---------------------------------------------------------------------------
+# Sarsa(lambda) training
+# ---------------------------------------------------------------------------
+def train(env, eta, n_episodes=N_episodes, alpha=alpha, lambda_=lambda_,
+          gamma=discount_factor, momentum=momentum, epsilon=epsilon,
+          trace_clip=trace_clip, W0=None, seed=seed, verbose=True):
+    ''' Episodic Sarsa(lambda) with linear function approximation.
+
+        For every step t we observe (s_t, a_t, r_t, s_{t+1}, a_{t+1}) and do
+            z_a  <- gamma*lambda*z_a + grad_{w_a} Q(s_t, a)   (a = a_t)
+            z_a  <- gamma*lambda*z_a                           (a != a_t)
+            z    <- clip(z, -5, 5)
+            delta = r_t + gamma*Q(s_{t+1}, a_{t+1}) - Q(s_t, a_t)
+        followed by SGD with Nesterov acceleration
+            v <- m v + alpha_i delta z
+            w <- w + m v + alpha_i delta z
+        where alpha_i = alpha / ||eta_i||_2 (alpha_i = alpha if eta_i = 0).
+
+        Returns the learned weights W (k x m) and the list of episode rewards.
+    '''
+    rng = np.random.default_rng(seed)
+    n_actions = env.action_space.n
+    m = eta.shape[0]
+
+    # Q-function weights: one row per action. Zero init is *optimistic*
+    # because every true Q-value is negative (reward -1 per step), so the
+    # greedy policy naturally tries actions it has not yet tried.
+    W = np.zeros((n_actions, m)) if W0 is None else W0.copy()
+
+    # Per-basis learning rate alpha_i = alpha / ||eta_i|| (broadcast over actions)
+    norms = np.linalg.norm(eta, axis=1)
+    norms[norms == 0] = 1.
+    alphas = alpha / norms                       # shape (m,)
+
+    episode_rewards = []
+    for ep in range(n_episodes):
+        # Reset environment, eligibility trace and velocity at every episode
+        s, _ = env.reset(seed=int(rng.integers(2**31)))
+        phi = features(scale_state_variables(s), eta)
+        z = np.zeros_like(W)
+        v = np.zeros_like(W)
+
+        a = epsilon_greedy(Qvalues(phi, W), epsilon, rng)
+        done = truncated = False
+        total_reward = 0.
+
+        while not (done or truncated):
+            next_s, r, done, truncated, _ = env.step(a)
+            next_phi = features(scale_state_variables(next_s), eta)
+            next_a = epsilon_greedy(Qvalues(next_phi, W), epsilon, rng)
+            total_reward += r
+
+            # Eligibility trace update: gradient of Q(s,a) wrt w_a is phi(s)
+            z *= gamma * lambda_
+            z[a] += phi
+            np.clip(z, -trace_clip, trace_clip, out=z)
+
+            # TD error. Reaching the goal (done) is a true terminal state, so
+            # its value is 0. Hitting the 200-step limit (truncated) is NOT a
+            # terminal state of the MDP (the time is not part of the state),
+            # so there we still bootstrap from Q(s', a').
+            q_sa = W[a] @ phi
+            target = r if done else r + gamma * (W[next_a] @ next_phi)
+            delta = target - q_sa
+
+            # SGD with Nesterov acceleration, per-basis scaled learning rate
+            step = alphas * delta * z
+            v = momentum * v + step
+            W += momentum * v + step
+
+            phi, a = next_phi, next_a
+
+        episode_rewards.append(total_reward)
+        if verbose and (ep + 1) % 20 == 0:
+            print('Episode {:4d} | reward {:6.1f} | avg last 20: {:7.2f}'.format(
+                ep + 1, total_reward, np.mean(episode_rewards[-20:])))
+
+    return W, episode_rewards
+
+
+def evaluate(env, W, eta, n_episodes=50, seed=None):
+    ''' Run the greedy policy (exactly like check_solution.py) and return
+        the list of episode rewards.
+    '''
+    rng = np.random.default_rng(seed)
+    rewards = []
+    for _ in range(n_episodes):
+        s, _ = env.reset(seed=int(rng.integers(2**31)))
+        done = truncated = False
+        total = 0.
+        while not (done or truncated):
+            a = int(np.argmax(Qvalues(features(scale_state_variables(s), eta), W)))
+            s, r, done, truncated, _ = env.step(a)
+            total += r
+        rewards.append(total)
+    return rewards
+
+
+# ---------------------------------------------------------------------------
+# Problem 2 (d): analysis of the learned policy
+# ---------------------------------------------------------------------------
+ACTION_NAMES = ['Push left (0)', 'No push (1)', 'Push right (2)']
+ACTION_COLORS = ['#257de0', '#f47230', '#00b894']   # blue, orange, aqua
+REWARD_COLOR, AVG_COLOR = '#9fc3ee', '#257de0'      # light / dark blue
+
+def q_on_grid(W, eta, n_points=100):
+    ''' Evaluate Q(s, a) on an n_points x n_points grid covering the whole
+        state space (original units). Returns position grid, velocity grid
+        and Q with shape (n_points, n_points, k).
+    '''
+    pos = np.linspace(low[0], high[0], n_points)
+    vel = np.linspace(low[1], high[1], n_points)
+    P, V = np.meshgrid(pos, vel)
+    states = np.stack([P.ravel(), V.ravel()], axis=1)
+    phi = np.cos(np.pi * scale_state_variables(states) @ eta.T)   # (n^2, m)
+    Q = (phi @ W.T).reshape(n_points, n_points, -1)
+    return P, V, Q
+
+def plot_training_rewards(curves, fname, title):
+    ''' (d)(1): episodic total reward during training.
+        curves: list of (label, rewards); one curve -> raw + running average,
+        several curves -> running averages only (for comparisons).
+    '''
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    if len(curves) == 1:
+        label, rewards = curves[0]
+        x = np.arange(1, len(rewards) + 1)
+        ax.plot(x, rewards, color=REWARD_COLOR, lw=1, label='Episode reward')
+        ax.plot(x, running_average(rewards, 10), color=AVG_COLOR, lw=2,
+                label='Running average (10 episodes)')
+    else:
+        for (label, rewards), c in zip(curves, ACTION_COLORS):
+            x = np.arange(1, len(rewards) + 1)
+            ax.plot(x, running_average(rewards, 10), color=c, lw=2,
+                    label=label + ' (10-episode running average)')
+    ax.axhline(-135, color='#666666', ls='--', lw=1, label='Target (-135)')
+    ax.set_xlabel('Episode')
+    ax.set_ylabel('Total episode reward')
+    ax.set_title(title)
+    ax.grid(alpha=0.3)
+    ax.legend(loc='lower right')
+    fig.tight_layout()
+    fig.savefig(fname, dpi=200)
+    return fig
+
+def plot_value_function(W, eta, fname, title):
+    ''' (d)(2): 3D surface of V(s) = max_a Q(s, a) over the state space. '''
+    P, V, Q = q_on_grid(W, eta)
+    value = Q.max(axis=2)
+    fig = plt.figure(figsize=(8, 6))
+    ax = fig.add_subplot(projection='3d')
+    surf = ax.plot_surface(P, V, value, cmap='Blues_r', linewidth=0, antialiased=True)
+    fig.colorbar(surf, ax=ax, shrink=0.6, pad=0.1, label='$V(s)=\\max_a Q(s,a)$')
+    ax.set_xlabel('Position')
+    ax.set_ylabel('Velocity')
+    ax.set_zlabel('Value')
+    ax.set_xticks([-1.2, -0.6, 0.0, 0.6])
+    ax.set_yticks([-0.07, 0.0, 0.07])
+    ax.set_title(title)
+    ax.view_init(elev=30, azim=-130)
+    fig.tight_layout()
+    fig.savefig(fname, dpi=200)
+    return fig
+
+def plot_policy(W, eta, fname, title):
+    ''' (d)(3): greedy policy argmax_a Q(s, a) over the state space,
+        as a 3D plot (height = action) next to its top view.
+    '''
+    P, V, Q = q_on_grid(W, eta, n_points=60)
+    policy = Q.argmax(axis=2)
+    fig = plt.figure(figsize=(13, 5.5))
+    ax3d = fig.add_subplot(1, 2, 1, projection='3d')
+    ax2d = fig.add_subplot(1, 2, 2)
+    for a in range(len(ACTION_NAMES)):
+        mask = policy == a
+        ax3d.scatter(P[mask], V[mask], policy[mask], color=ACTION_COLORS[a], s=8,
+                     depthshade=False, label=ACTION_NAMES[a])
+        ax2d.scatter(P[mask], V[mask], color=ACTION_COLORS[a], s=10, marker='s',
+                     label=ACTION_NAMES[a])
+    ax3d.set_xlabel('Position')
+    ax3d.set_ylabel('Velocity')
+    ax3d.set_zlabel('Action')
+    ax3d.set_zticks([0, 1, 2])
+    ax3d.set_xticks([-1.2, -0.6, 0.0, 0.6])
+    ax3d.set_yticks([-0.07, 0.0, 0.07])
+    ax3d.set_title('3D view')
+    ax3d.view_init(elev=25, azim=-60)
+    ax2d.set_xlabel('Position')
+    ax2d.set_ylabel('Velocity')
+    ax2d.set_title('Top view')
+    ax2d.axvline(0.5, color='#191919', lw=1, ls='--')
+    ax2d.text(0.49, high[1] * 0.92, 'goal', ha='right', va='top', fontsize=9)
+    ax2d.legend(loc='upper left', framealpha=0.9)
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(fname, dpi=200)
+    return fig
+
+
+if __name__ == '__main__':
+    import os
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    os.makedirs('images', exist_ok=True)
+
+    # Basis: all eta in {0,1,2}^2 -> m = 9 basis functions
+    eta = fourier_basis(p, n=2)
+
+    # Training process
+    W, episode_reward_list = train(env, eta)
+
+    # Evaluate the greedy policy on 50 fresh episodes (same test as check_solution.py)
+    test_rewards = evaluate(env, W, eta, n_episodes=50, seed=seed + 1)
+    avg = np.mean(test_rewards)
+    ci = 1.96 * np.std(test_rewards) / np.sqrt(len(test_rewards))
+    print('Greedy policy: average total reward {:.1f} +/- {:.1f} (95% CI) over 50 episodes'.format(avg, ci))
+
+    # Save weights in the format required by check_solution.py
+    with open('weights.pkl', 'wb') as f:
+        pickle.dump({'W': W, 'N': eta}, f)
+    print('Saved W {} and N {} to weights.pkl'.format(W.shape, eta.shape))
+
+    # ---------------- (d)(1)-(3): analysis of the learned policy ----------------
+    plot_training_rewards([('With [0,0]', episode_reward_list)], 'images/Prob2-d1-rewards.png',
+                          'Total reward per training episode (Sarsa($\\lambda$), Fourier basis p=2)')
+    plot_value_function(W, eta, 'images/Prob2-d2-value.png',
+                        'Value function $V(s)=\\max_a Q(s,a)$ of the learned policy')
+    plot_policy(W, eta, 'images/Prob2-d3-policy.png',
+                'Greedy policy $\\pi(s)=\\arg\\max_a Q(s,a)$ over the state space')
+
+    # ---------------- (d)(4): basis without eta = [0, 0] ----------------
+    # Same hyperparameters and seed; only the constant basis function is removed.
+    eta_nobias = eta[np.linalg.norm(eta, axis=1) > 0]
+    W_nb, rewards_nb = train(env, eta_nobias, verbose=False)
+    test_nb = evaluate(env, W_nb, eta_nobias, n_episodes=50, seed=seed + 1)
+    print('Without eta=[0,0]: greedy policy average total reward {:.1f} +/- {:.1f} (95% CI)'.format(
+        np.mean(test_nb), 1.96 * np.std(test_nb) / np.sqrt(len(test_nb))))
+    _, _, Q_b = q_on_grid(W, eta)
+    _, _, Q_nb = q_on_grid(W_nb, eta_nobias)
+    print('Mean of V(s) over the state grid: with [0,0] {:.1f}, without {:.1f}'.format(
+        Q_b.max(axis=2).mean(), Q_nb.max(axis=2).mean()))
+
+    plot_training_rewards([('With [0,0]', episode_reward_list), ('Without [0,0]', rewards_nb)],
+                          'images/Prob2-d4-rewards.png',
+                          'Training reward with and without the constant basis $\\eta=[0,0]$')
+    plot_value_function(W_nb, eta_nobias, 'images/Prob2-d4-value.png',
+                        'Value function without $\\eta=[0,0]$')
+    plot_policy(W_nb, eta_nobias, 'images/Prob2-d4-policy.png',
+                'Greedy policy without $\\eta=[0,0]$')
+
     env.close()
-    
-
-# Plot Rewards
-plt.plot([i for i in range(1, N_episodes+1)], episode_reward_list, label='Episode reward')
-plt.plot([i for i in range(1, N_episodes+1)], running_average(episode_reward_list, 10), label='Average episode reward')
-plt.xlabel('Episodes')
-plt.ylabel('Total reward')
-plt.title('Total Reward vs Episodes')
-plt.legend()
-plt.grid(alpha=0.3)
-plt.show()
+    plt.show()
